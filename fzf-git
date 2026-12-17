@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+
+export LESS='' \
+  autopushing='y'
+
+SHELL=$(command -v bash)
+
+_colorize() {
+  local string
+  string="${1//\[/\\033\[0;32m\[}"
+  string="${string//\]/\]\\033\[0m}"
+  printf '%b\n' "${string}"
+}
+
+export -f _colorize
+
+HEADER="$(_colorize "[ctrl-s] Go to stage [ctrl-b] Manage branches [ctrl-x] Manage stash [Escape] Exit
+[ctrl-r] Reset to commit [ctrl-f] Push to remote [ctrl-u] Pull from remote [ctrl-c] New commit
+[ctrl-e] Amend last commit [ctrl-t] Create tag [ctrl-p] Toggle preview [Enter] Show commit
+")
+
+"
+
+: "${PREVIEW:=off}"
+if [ "$PREVIEW" = "off" ]; then
+  export preview=' --preview-window=hidden'
+else
+  export preview=''
+fi
+
+if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = 'true' ]; then
+  export dots='' \
+  head="REPO  $(basename "$(git rev-parse --show-toplevel)")"
+else
+  export dots=" --git-dir=$HOME/.local/share/.dotfiles.git --work-tree=$HOME " \
+  head="DOTFILES"
+fi
+
+add_tracked() {
+  [ $# -gt 0 ] && git $dots add "$@"
+}
+
+remove_tracked() {
+  for file in "$@"; do
+    git $dots reset HEAD -- "$file" >/dev/null 2>&1 || git $dots rm --cached "$file"
+  done
+}
+
+discard_changes() {
+  [ $# -eq 0 ] && return
+  clear
+  printf '%s\n' "Descartar cambios locales permanentemente en:"
+  printf '  %s\n' "$@"
+  printf '%s' "Confirmar? (y/n) "
+  read -n1 -r confirmation
+  if [[ "$confirmation" = 'y' ]]; then
+    for file in "$@"; do
+      git $dots checkout -- "$file" 2>/dev/null || rm -rf -- "$file"
+    done
+  fi
+}
+
+amend_commit() {
+  clear
+  last_msg=$(git $dots log -1 --pretty=%s 2>/dev/null)
+  printf '%s\n' "Enmendar ultimo commit: '$last_msg'"
+  printf '%s' "Confirmar amend sin cambiar mensaje? (y/n) "
+  read -n1 -r confirmation
+  [[ "$confirmation" = 'y' ]] \
+    && git $dots commit --amend --no-edit
+}
+
+pull_remote() {
+  clear
+  printf '%s\n' "Ejecutando git pull..."
+  git $dots pull
+  printf '%s' "Pulsa Enter para continuar..."
+  read -r _
+}
+
+search_pattern() {
+  clear
+  printf '%s' "pon patron a buscar: "
+  read -r patron
+  [ -z "$patron" ] && return
+
+  sel=$(git -P $dots grep -n --color=always --column "$patron" \
+    | fzf --ansi -d':' --with-nth 1,2,4..)
+
+  if [ -n "$sel" ]; then
+    archivo=$(printf '%s' "$sel" | cut -d':' -f1)
+    linea=$(printf '%s' "$sel" | cut -d':' -f2)
+    columna=$(printf '%s' "$sel" | cut -d':' -f3)
+    ${EDITOR:-vi} +"call cursor($linea,$columna)" "$archivo"
+  fi
+}
+
+stagio() {
+  git $dots -c color.status=always status --short --branch
+}
+
+export -f add_tracked stagio remove_tracked discard_changes amend_commit pull_remote search_pattern
+
+stage() {
+  local HEADER="$(_colorize "[tab] toggle selection [ctrl-s] select all [escape] Return
+[ctrl-a] add selected [ctrl-r] unstage selected [ctrl-d] discard local changes
+[enter] edit selected [ctrl-c] New commit [ctrl-e] Amend commit [ctrl-p] Toggle preview
+")
+
+"
+  stagio \
+    | fzf --ansi --header="$head
+$HEADER" -m $preview \
+    --header-lines=1 \
+    --header-first \
+    --no-info \
+    --preview="git $dots -c color.ui=always diff {2}" \
+    --bind "ctrl-a:execute(add_tracked {+2})+reload(stagio)" \
+    --bind "ctrl-r:execute(remove_tracked {+2})+reload(stagio)" \
+    --bind "ctrl-d:execute(discard_changes {+2})+reload(stagio)" \
+    --bind "enter:execute(${EDITOR:-vi} {+2})+reload(stagio)" \
+    --bind "ctrl-c:execute(git $dots commit)+reload(stagio)" \
+    --bind "ctrl-e:execute(amend_commit)+reload(stagio)" \
+    --bind "ctrl-f:execute(search_pattern)" \
+    --bind "ctrl-s:toggle-all" \
+    --bind "ctrl-p:toggle-preview"
+}
+
+# branches {{{
+
+reset_commit() {
+  clear
+  printf '%s' "are you sure you want to go back to this commit? (y/n) "
+  read -n1 -r confirmation
+  [[ "$confirmation" = 'y' ]] \
+    && git $dots reset --hard "$@"
+}
+
+merge_branch() {
+  clear
+  current=$(git $dots branch --show-current)
+  printf '%s' "are you sure you want to merge $1 into $current? (y/n) "
+  read -n1 -r confirmation
+  [[ "$confirmation" = 'y' ]] \
+    && git $dots merge "$1"
+}
+
+new_branch() {
+  clear
+  printf '%s' "nombre de la nueva rama: "
+  read -r rama
+  [ -n "$rama" ] && git $dots branch "$rama"
+}
+
+rename_branch() {
+  clear
+  printf '%s' "nombre nuevo de la rama: "
+  read -r rama
+  [ -n "$rama" ] && git $dots branch -m "$rama"
+}
+
+delete_branch() {
+  clear
+  printf '%s' "eliminar $1: (y/n) "
+  read -n1 -r confirmation
+  [[ "$confirmation" = 'y' ]] \
+    && git $dots branch -d "$1"
+}
+#}}}
+export -f merge_branch new_branch delete_branch rename_branch
+
+# stash {{{
+
+stash_list() {
+  git $dots stash list --color=always
+}
+
+stash_save() {
+  clear
+  printf '%s' "mensaje para el stash (Enter para omitir): "
+  read -r msg
+  if [ -n "$msg" ]; then
+    git $dots stash push -m "$msg"
+  else
+    git $dots stash push
+  fi
+}
+
+stash_apply() {
+  local ref
+  ref=$(printf '%s' "$1" | cut -d':' -f1)
+  [ -n "$ref" ] && git $dots stash apply "$ref"
+}
+
+stash_pop() {
+  local ref
+  ref=$(printf '%s' "$1" | cut -d':' -f1)
+  [ -n "$ref" ] && git $dots stash pop "$ref"
+}
+
+stash_drop() {
+  local ref
+  ref=$(printf '%s' "$1" | cut -d':' -f1)
+  [ -z "$ref" ] && return
+  clear
+  printf '%s' "eliminar $ref permanentemente? (y/n) "
+  read -n1 -r confirmation
+  [[ "$confirmation" = 'y' ]] \
+    && git $dots stash drop "$ref"
+}
+
+manage_stash() {
+  local HEADER="$(_colorize "[Enter] Apply stash [ctrl-o] Pop stash [ctrl-n] Save new stash
+[ctrl-d] Drop stash [ctrl-p] Toggle preview [Escape] Return
+")
+
+"
+  stash_list \
+    | fzf --ansi $preview \
+    --preview="echo {} | cut -d':' -f1 | xargs -I % git $dots stash show -p --color=always %" \
+    --bind "enter:execute(stash_apply {})+reload(stash_list)" \
+    --bind "ctrl-o:execute(stash_pop {})+reload(stash_list)" \
+    --bind "ctrl-n:execute(stash_save)+reload(stash_list)" \
+    --bind "ctrl-d:execute(stash_drop {})+reload(stash_list)" \
+    --bind "ctrl-p:toggle-preview" \
+    --header="$head
+$HEADER" --prompt="stash: "
+}
+#}}}
+export -f stash_list stash_save stash_apply stash_pop stash_drop manage_stash
+
+crear_tag() {
+  clear
+  printf '%s' "pon nombre: "
+  read -r nombre
+  [ -n "$nombre" ] && git $dots tag "$nombre"
+}
+
+branch() {
+  git $dots branch | tr -d '* '
+}
+export -f branch
+
+manage_branches() {
+  local HEADER="$(_colorize "[Enter] Change branch [Escape] Return
+[ctrl-m] Merge branch [ctrl-n] Create new branch [ctrl-d] Delete branch
+[ctrl-r] Rename branch
+")
+
+"
+  branch \
+    | fzf --bind "ctrl-m:execute(merge_branch {})+reload(branch)" \
+    --bind "ctrl-n:execute(new_branch)+reload(branch)" \
+    --bind "ctrl-r:execute(rename_branch)+reload(branch)" \
+    --bind "ctrl-d:execute(delete_branch {})+reload(branch)" \
+    --bind "enter:execute(git $dots checkout {})+reload(branch)" \
+    --header="$head
+$HEADER" --prompt="ramas: "
+}
+
+_comando() {
+  git $dots log \
+    --color=always \
+    --format="%C(cyan)%h %C(blue)%ad %C(cyan)%an %C(auto)%d \
+  %C(yellow)%s%+b %C(black)%ae" \
+    --date=iso8601-local
+}
+export -f _comando manage_branches stage reset_commit crear_tag
+
+loga() {
+  local diff_pager="cat"
+  command -v diff-so-fancy >/dev/null 2>&1 && diff_pager="diff-so-fancy"
+
+  _comando |
+    fzf -i -e +s \
+    --reverse \
+    --tiebreak=index \
+    -m \
+    --ansi $preview \
+    --with-nth 2.. \
+    --preview="echo {} | grep -o '[a-f0-9]\{7,\}' | head -1 | xargs -I % sh -c 'git $dots show --color=always % | $diff_pager'" \
+    --header "$head
+$HEADER" \
+    --bind "enter:execute(git $dots -c color.ui=always show {1})" \
+    --bind "ctrl-s:execute:clear; stage" \
+    --bind "ctrl-x:execute(manage_stash)+reload(_comando)" \
+    --bind "ctrl-m:execute:git $dots ls-files | less -R" \
+    --bind "ctrl-p:toggle-preview" \
+    --bind "ctrl-f:execute:git $dots remote | xargs -r -L1 git $dots push --all" \
+    --bind "ctrl-u:execute(pull_remote)+reload(_comando)" \
+    --bind "ctrl-e:execute(amend_commit)+reload(_comando)" \
+    --bind "ctrl-r:execute(reset_commit {1})+reload(_comando)" \
+    --bind 'ctrl-b:execute(manage_branches)+reload(_comando)' \
+    --bind 'ctrl-t:execute(crear_tag)+reload(_comando)' \
+    --bind "ctrl-c:execute(git $dots commit || notify-send 'nothing to be commited' 2>/dev/null)+reload(_comando)"
+}
+
+loga
+
+# vim:foldmethod=marker
