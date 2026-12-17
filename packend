@@ -1,0 +1,244 @@
+#!/bin/sh
+
+# Interactive APT Package Manager with fzf (Zero-memory streaming & tmpfs cache POSIX sh)
+
+for dep in apt-cache dpkg-query fzf awk; do
+    command -v "$dep" >/dev/null 2>&1 || {
+        printf '\033[0;31mError: %s is not installed.\033[0m\n' "$dep"
+        exit 1
+    }
+done
+
+: "${SELECT_MIRRORS:=netselect-apt}"
+export SELECT_MIRRORS
+export LESS='-R'
+
+if command -v sudo >/dev/null 2>&1; then
+    export priv="sudo"
+elif command -v doas >/dev/null 2>&1; then
+    export priv="doas"
+else
+    export priv=""
+fi
+
+: "${no_confirm:=1}"
+if [ "$no_confirm" = '1' ]; then
+    export no_prompt="-y"
+else
+    export no_prompt=""
+fi
+
+# Pure POSIX builtin colorizer (zero external forks)
+_colorize() {
+    _rest="$1"
+    while [ -n "$_rest" ]; do
+        case "$_rest" in
+            *\[*\]*)
+                _before="${_rest%%\[*}"
+                _after_open="${_rest#*\[}"
+                _inside="${_after_open%%\]*}"
+                _rest="${_after_open#*\]}"
+                printf '%s\033[0;32m[%s]\033[0m' "$_before" "$_inside"
+                ;;
+            *)
+                printf '%s' "$_rest"
+                break
+                ;;
+        esac
+    done
+    printf '\n'
+}
+
+# Keybindings
+: "${install_pkgs:=ctrl-i}"
+: "${remove_pkgs:=ctrl-r}"
+: "${purge_pkgs:=ctrl-p}"
+: "${upgrade_all:=ctrl-u}"
+: "${set_fastest_mirrors:=ctrl-m}"
+: "${list_installed:=ctrl-l}"
+: "${list_all:=ctrl-a}"
+: "${clean_cache:=ctrl-w}"
+: "${history_log:=ctrl-h}"
+: "${show_repositories:=ctrl-s}"
+: "${show_files:=ctrl-f}"
+: "${find_owner:=ctrl-z}"
+: "${download_package:=ctrl-d}"
+
+# Temporary directory cache (RAM tmpfs on Linux)
+tmp_dir="${TMPDIR:-/tmp}"
+cache_file="$tmp_dir/apt_fzf_cache_${USER:-$(id -u)}.txt"
+
+_build_cache() {
+    mkdir -p "$tmp_dir"
+    tmp_build=$(mktemp "$tmp_dir/apt_fzf_build.XXXXXX") || return 1
+    # Stream installed packages directly via process/pipe into awk (zero shell RAM variable)
+    {
+        dpkg-query -W -f='INST\t${Package}\n' 2>/dev/null
+        apt-cache search '' 2>/dev/null
+    } | awk '
+        /^INST	/ {
+            installed[substr($0, 6)] = 1
+            next
+        }
+        {
+            pkg = $1
+            sub(/^[^ ]+ - /, "", $0)
+            if (pkg in installed) {
+                printf "%s	[0;32m[instalado][0m %s
+", pkg, $0
+            } else {
+                printf "%s	%s
+", pkg, $0
+            }
+        }
+    ' > "$tmp_build" && [ -s "$tmp_build" ] && mv -f "$tmp_build" "$cache_file"
+}
+
+# Internal dispatch for POSIX sh subshells
+case "$1" in
+    --refresh)
+        _build_cache
+        cat "$cache_file"
+        exit 0
+        ;;
+    --list-all)
+        if [ ! -s "$cache_file" ]; then
+            _build_cache
+        fi
+        cat "$cache_file"
+        exit 0
+        ;;
+    --list-installed)
+        dpkg-query -W -f='${Package}\t\033[0;32m[instalado]\033[0m ${binary:Summary}\n' 2>/dev/null
+        exit 0
+        ;;
+    --mirrors)
+        if ! command -v "$SELECT_MIRRORS" >/dev/null 2>&1; then
+            printf 'Error: %s no esta instalado.\n' "$SELECT_MIRRORS"
+        else
+            $priv "$SELECT_MIRRORS"
+        fi
+        printf '\nPulsa Enter para volver al menu...'
+        read -r _
+        exit 0
+        ;;
+    --upgrade)
+        $priv apt update $no_prompt && $priv apt upgrade $no_prompt && {
+            command -v notify-send >/dev/null 2>&1 && notify-send "APT" "Sistema actualizado con exito"
+        }
+        printf '\nPulsa Enter para volver al menu...'
+        read -r _
+        exit 0
+        ;;
+    --install)
+        shift
+        [ $# -eq 0 ] && exit 0
+        $priv apt install "$@" $no_prompt
+        printf '\nPulsa Enter para volver al menu...'
+        read -r _
+        exit 0
+        ;;
+    --remove)
+        shift
+        [ $# -eq 0 ] && exit 0
+        $priv apt autoremove "$@" $no_prompt
+        printf '\nPulsa Enter para volver al menu...'
+        read -r _
+        exit 0
+        ;;
+    --purge)
+        shift
+        [ $# -eq 0 ] && exit 0
+        $priv apt purge "$@" $no_prompt && {
+            command -v notify-send >/dev/null 2>&1 && notify-send "APT" "Paquetes purgados con exito"
+        }
+        printf '\nPulsa Enter para volver al menu...'
+        read -r _
+        exit 0
+        ;;
+    --clean)
+        $priv apt autoremove $no_prompt && $priv apt clean &&
+            printf 'Cache de APT limpiada y dependencias huerfanas eliminadas.\n'
+        printf '\nPulsa Enter para volver al menu...'
+        read -r _
+        exit 0
+        ;;
+    --history)
+        if [ -f /var/log/apt/history.log ]; then
+            less /var/log/apt/history.log
+        else
+            printf 'No se encontro /var/log/apt/history.log\n'
+            printf '\nPulsa Enter para volver al menu...'
+            read -r _
+        fi
+        exit 0
+        ;;
+    --repos)
+        {
+            grep -sh '^[^#]*deb' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null
+            grep -shE '^(Types|URIs|Suites|Components):' /etc/apt/sources.list.d/*.sources 2>/dev/null
+        } | less
+        exit 0
+        ;;
+    --download)
+        shift
+        [ $# -eq 0 ] && exit 0
+        (
+            cd "$tmp_dir" || exit 1
+            apt download "$@" && {
+                printf 'Descargado en %s\n' "$tmp_dir"
+                command -v notify-send >/dev/null 2>&1 && notify-send "APT" "Descargado en $tmp_dir: $*"
+            }
+        )
+        printf '\nPulsa Enter para volver al menu...'
+        read -r _
+        exit 0
+        ;;
+    --files)
+        pkg="$2"
+        [ -z "$pkg" ] && exit 0
+        if dpkg-query -W "$pkg" >/dev/null 2>&1; then
+            dpkg -L "$pkg" | less
+        else
+            printf 'El paquete %s no esta instalado.\n' "$pkg"
+            printf '\nPulsa Enter para volver al menu...'
+            read -r _
+        fi
+        exit 0
+        ;;
+    --owner)
+        clear
+        printf 'Introduce ruta o nombre de binario a buscar: '
+        read -r binario
+        [ -z "$binario" ] && exit 0
+        dpkg -S "$binario" 2>/dev/null | less
+        exit 0
+        ;;
+esac
+
+# Resolve absolute path using pure POSIX parameter expansion
+case "$0" in
+    /*) SELF="$0" ;;
+    */*) SELF="$(cd -- "${0%/*}" && pwd)/${0##*/}" ;;
+    *) SELF="$(command -v -- "$0")" ;;
+esac
+
+HEADER_PKGS="$(_colorize "[$install_pkgs] Instalar [$remove_pkgs] Eliminar [$purge_pkgs] Purgar [$upgrade_all] Actualizar todo
+[$list_installed] Ver instalados [$list_all] Ver todos [$clean_cache] Limpiar cache [$history_log] Historial
+[$show_repositories] Repositorios [$show_files] Archivos del paquete [$find_owner] Buscar dueno de archivo
+[$download_package] Descargar .deb en /tmp [$set_fastest_mirrors] Mirrors rapidos [Tab] Multi-seleccion [Esc] Salir")"
+
+TAB="$(printf '\t')"
+
+# Build cache if missing or older than APT status/lists (automatic invalidation!)
+need_rebuild=0
+if [ ! -s "$cache_file" ]; then
+    need_rebuild=1
+elif [ /var/lib/dpkg/status -nt "$cache_file" ] || [ /var/lib/apt/pkgcache.bin -nt "$cache_file" ]; then
+    need_rebuild=1
+fi
+
+[ "$need_rebuild" -eq 1 ] && _build_cache
+
+# Direct file descriptor redirection into fzf (zero shell RAM, instant startup)
+fzf     --prompt='APT > '     --marker="M"     --ansi     --delimiter="$TAB"     --with-nth="1.."     --layout=reverse     --cycle     --multi     --inline-info     --header="$HEADER_PKGS"     --border="${BORDER:-sharp}"     --preview "apt-cache show {1} 2>/dev/null"     --preview-window="down:wrap:border-${PREVIEW_BORDER:-sharp}"     --exact     -i     --bind "$install_pkgs:execute("$SELF" --install {+1})+reload("$SELF" --refresh)"     --bind "$remove_pkgs:execute("$SELF" --remove {+1})+reload("$SELF" --refresh)"     --bind "$purge_pkgs:execute("$SELF" --purge {+1})+reload("$SELF" --refresh)"     --bind "$upgrade_all:execute("$SELF" --upgrade)+reload("$SELF" --refresh)"     --bind "$list_installed:reload("$SELF" --list-installed)"     --bind "$list_all:reload("$SELF" --list-all)"     --bind "$clean_cache:execute("$SELF" --clean)+reload("$SELF" --refresh)"     --bind "$history_log:execute("$SELF" --history)"     --bind "$show_repositories:execute("$SELF" --repos)"     --bind "$show_files:execute("$SELF" --files {1})"     --bind "$find_owner:execute("$SELF" --owner)"     --bind "$download_package:execute("$SELF" --download {+1})"     --bind "$set_fastest_mirrors:execute("$SELF" --mirrors)"     -q "${*:-}" < "$cache_file"
