@@ -1,0 +1,308 @@
+#!/bin/sh
+
+# Interactive GPG Key & File Manager with fzf (Zero-overhead POSIX sh, 2-view design)
+
+for dep in gpg fzf awk; do
+    command -v "$dep" >/dev/null 2>&1 || {
+        printf '\033[0;31mError: %s is not installed.\033[0m\n' "$dep"
+        exit 1
+    }
+done
+
+KEY_SERVER='hkps://keyserver.ubuntu.com'
+
+# Pure POSIX builtin colorizer (zero external forks)
+_colorize() {
+    _rest="$1"
+    while [ -n "$_rest" ]; do
+        case "$_rest" in
+            *\[*\]*)
+                _before="${_rest%%\[*}"
+                _after_open="${_rest#*\[}"
+                _inside="${_after_open%%\]*}"
+                _rest="${_after_open#*\]}"
+                printf '%s\033[0;32m[%s]\033[0m' "$_before" "$_inside"
+                ;;
+            *)
+                printf '%s' "$_rest"
+                break
+                ;;
+        esac
+    done
+    printf '\n'
+}
+
+_copy_clip() {
+    _text="$1"
+    if command -v wl-copy >/dev/null 2>&1 && [ -n "$WAYLAND_DISPLAY" ]; then
+        printf '%s' "$_text" | wl-copy
+    elif command -v xclip >/dev/null 2>&1; then
+        printf '%s' "$_text" | xclip -r -sel clipboard
+    elif command -v xsel >/dev/null 2>&1; then
+        printf '%s' "$_text" | xsel -ib
+    elif command -v termux-clipboard-set >/dev/null 2>&1; then
+        printf '%s' "$_text" | termux-clipboard-set
+    else
+        printf '%s\n' "$_text"
+        return 1
+    fi
+}
+
+# Pure POSIX suffix extractor (replaces ${fpr: -16} without subshells)
+_short_id() {
+    _s="$1"
+    while [ "${#_s}" -gt 16 ]; do
+        _s="${_s#?}"
+    done
+    printf '%s' "$_s"
+}
+
+_list_keys() {
+    _sec_fprs=$(gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '$1 == "fpr" { print $10 }')
+    gpg --list-keys --with-colons 2>/dev/null | awk -F: -v secs="$_sec_fprs" '
+        BEGIN {
+            split(secs, arr, "\n")
+            for (i in arr) if (arr[i] != "") mine[arr[i]] = 1
+        }
+        $1 == "pub" { trust = $2; fpr = "" }
+        $1 == "fpr" && fpr == "" { fpr = $10 }
+        $1 == "uid" && fpr != "" {
+            if (fpr in mine) {
+                tag = "\033[0;32m[MIA]\033[0m "
+            } else {
+                tag = "\033[0;33m[OTRO]\033[0m"
+            }
+            printf "%s\t%s [%s] %s\n", fpr, tag, trust, $10
+            fpr = ""
+        }
+    '
+}
+
+_list_private_keys() {
+    gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '
+        $1 == "sec" { trust = $2; fpr = "" }
+        $1 == "fpr" && fpr == "" { fpr = $10 }
+        $1 == "uid" && fpr != "" {
+            printf "%s\t\033[0;32m[MIA]\033[0m  [%s] %s\n", fpr, trust, $10
+            fpr = ""
+        }
+    '
+}
+
+_list_files() {
+    for _f in *; do
+        [ -f "$_f" ] && printf '%s\n' "$_f"
+    done
+}
+
+# Resolve absolute path using pure POSIX builtins
+case "$0" in
+    /*) SELF="$0" ;;
+    */*) SELF="$(cd -- "${0%/*}" && pwd)/${0##*/}" ;;
+    *) SELF="$(command -v -- "$0")" ;;
+esac
+
+TAB="$(printf '\t')"
+
+# Subshell dispatch for fzf bindings
+case "$1" in
+    --list-keys)
+        _list_keys
+        exit 0
+        ;;
+    --list-files)
+        _list_files
+        exit 0
+        ;;
+    --copy)
+        fpr="$2"
+        [ -z "$fpr" ] && exit 0
+        if _copy_clip "$fpr"; then
+            command -v notify-send >/dev/null 2>&1 && notify-send "GPG" "Huella copiada: $fpr"
+            printf 'Huella copiada al portapapeles: %s\n' "$fpr"
+        else
+            printf 'Huella: %s\n' "$fpr"
+        fi
+        sleep 1
+        exit 0
+        ;;
+    --gen)
+        gpg --full-generate-key --expert
+        exit 0
+        ;;
+    --del)
+        fpr="$2"
+        [ -z "$fpr" ] && exit 0
+        printf 'Eliminar clave %s? (s/n): ' "$fpr"
+        read -r resp
+        case "$resp" in
+            s|S)
+                gpg --batch --yes --delete-secret-keys "$fpr" 2>/dev/null
+                gpg --batch --yes --delete-keys "$fpr" 2>/dev/null
+                if ! gpg --list-keys "$fpr" >/dev/null 2>&1; then
+                    command -v notify-send >/dev/null 2>&1 && notify-send "GPG" "Clave eliminada"
+                    printf 'Clave eliminada.\n'
+                else
+                    printf 'No se pudo eliminar la clave.\n'
+                fi
+                sleep 1
+                ;;
+        esac
+        exit 0
+        ;;
+    --exp-pub)
+        fpr="$2"
+        [ -z "$fpr" ] && exit 0
+        out="public_$(_short_id "$fpr").asc"
+        gpg --output "$out" --armor --export "$fpr" &&
+            printf 'Clave publica exportada a: %s\n' "$out"
+        sleep 1.5
+        exit 0
+        ;;
+    --exp-sec)
+        fpr="$2"
+        [ -z "$fpr" ] && exit 0
+        if ! gpg --list-secret-keys "$fpr" >/dev/null 2>&1; then
+            printf '\033[0;31mError: Esta clave es [OTRO], no tienes su clave privada.\033[0m\n'
+            sleep 1.5
+            exit 1
+        fi
+        out="secret_$(_short_id "$fpr").asc"
+        gpg --output "$out" --armor --export-secret-keys "$fpr" &&
+            printf 'Clave privada exportada (backup) a: %s\n' "$out"
+        sleep 1.5
+        exit 0
+        ;;
+    --revoke)
+        fpr="$2"
+        [ -z "$fpr" ] && exit 0
+        printf 'Quieres revocar la clave %s? (s/n): ' "$fpr"
+        read -r resp
+        case "$resp" in
+            s|S)
+                rev_file="revoke_$(_short_id "$fpr").asc"
+                gpg --output "$rev_file" --gen-revoke "$fpr" || exit 1
+                gpg --import "$rev_file" || exit 1
+                printf 'Subir revocacion a %s? (s/n): ' "$KEY_SERVER"
+                read -r subir
+                case "$subir" in
+                    s|S) gpg --keyserver "$KEY_SERVER" --send-keys "$fpr" ;;
+                esac
+                sleep 1
+                ;;
+        esac
+        exit 0
+        ;;
+    --upload)
+        fpr="$2"
+        [ -z "$fpr" ] && exit 0
+        printf 'Subir clave publica %s a %s? (s/n): ' "$fpr" "$KEY_SERVER"
+        read -r resp
+        case "$resp" in
+            s|S)
+                gpg --keyserver "$KEY_SERVER" --send-keys "$fpr"
+                sleep 1.5
+                ;;
+        esac
+        exit 0
+        ;;
+    --search)
+        printf 'Email, nombre o ID a buscar en %s: ' "$KEY_SERVER"
+        read -r query
+        [ -z "$query" ] && exit 0
+        gpg --keyserver "$KEY_SERVER" --search-keys "$query"
+        sleep 1
+        exit 0
+        ;;
+    --import)
+        keyfile="$2"
+        if [ -z "$keyfile" ]; then
+            keyfile=$(_list_files | fzf --prompt='Archivo de clave: ')
+        fi
+        [ -z "$keyfile" ] && exit 0
+        gpg --import "$keyfile"
+        sleep 1.5
+        exit 0
+        ;;
+    --decrypt)
+        file="$2"
+        [ -z "$file" ] && exit 0
+        out="${file%.gpg}"
+        out="${out%.pgp}"
+        out="${out%.asc}"
+        [ "$out" = "$file" ] && out="${file}.decrypted"
+        gpg --output "$out" --decrypt "$file" &&
+            printf 'Desencriptado en: %s\n' "$out"
+        sleep 1.5
+        exit 0
+        ;;
+    --enc-sym)
+        file="$2"
+        [ -z "$file" ] && exit 0
+        gpg --symmetric --armor "$file" &&
+            printf 'Encriptado (simetrico) en: %s.asc\n' "$file"
+        sleep 1.5
+        exit 0
+        ;;
+    --enc-asym)
+        file="$2"
+        [ -z "$file" ] && exit 0
+        recipient=$(_list_keys | fzf --ansi --delimiter="$TAB" --with-nth="2.." --prompt='Destinatario: ' | cut -f1)
+        [ -z "$recipient" ] && exit 0
+        gpg --encrypt --armor --recipient "$recipient" "$file" &&
+            printf 'Encriptado para %s en: %s.asc\n' "$recipient" "$file"
+        sleep 1.5
+        exit 0
+        ;;
+    --sign)
+        file="$2"
+        [ -z "$file" ] && exit 0
+        signer=$(_list_private_keys | fzf --ansi --delimiter="$TAB" --with-nth="2.." --prompt='Firmar con clave: ' | cut -f1)
+        [ -z "$signer" ] && exit 0
+        gpg --local-user "$signer" --armor --detach-sign "$file" &&
+            printf 'Firma generada en: %s.asc\n' "$file"
+        sleep 1.5
+        exit 0
+        ;;
+    --verify)
+        sig_file="$2"
+        [ -z "$sig_file" ] && exit 0
+        gpg --verify "$sig_file"
+        printf 'Pulsa Enter para continuar...'
+        read -r _
+        exit 0
+        ;;
+esac
+
+trap 'tput cnorm 2>/dev/null' EXIT INT TERM
+
+HEADER_KEYS="$(_colorize "[Tab] Cambiar a Archivos [Esc] Salir
+[Ctrl-g] Generar llaves [Ctrl-d] Eliminar [Ctrl-x] Exportar publica [Ctrl-b] Backup privada
+[Ctrl-a] Revocar [Ctrl-e] Editar [Ctrl-r] Buscar keyserver [Ctrl-k] Importar [Ctrl-u] Subir
+[Enter] Copiar huella")"
+
+HEADER_FILES="$(_colorize "[Tab] Cambiar a Llavero [Esc] Salir
+[Enter/Ctrl-n] Desencriptar [Ctrl-p] Cifrar simetrico [Ctrl-m] Cifrar asimetrico
+[Ctrl-s] Firmar archivo [Ctrl-v] Verificar firma [Ctrl-k] Importar clave")"
+
+MODE="keys"
+
+while true; do
+    if [ "$MODE" = "keys" ]; then
+        RESULT=$("$SELF" --list-keys | fzf             --ansi             --delimiter="$TAB"             --with-nth="2.."             --preview="gpg --list-key {1}"             --preview-window="down:wrap:10"             --header="$HEADER_KEYS"             --prompt="1/2 LLAVERO: "             --inline-info             --expect="tab"             --bind "enter:execute("$SELF" --copy {1})"             --bind "ctrl-g:execute("$SELF" --gen)+reload("$SELF" --list-keys)"             --bind "ctrl-d:execute("$SELF" --del {1})+reload("$SELF" --list-keys)"             --bind "ctrl-x:execute("$SELF" --exp-pub {1})"             --bind "ctrl-b:execute("$SELF" --exp-sec {1})"             --bind "ctrl-a:execute("$SELF" --revoke {1})+reload("$SELF" --list-keys)"             --bind "ctrl-e:execute(gpg --edit-key {1})+reload("$SELF" --list-keys)"             --bind "ctrl-r:execute("$SELF" --search)+reload("$SELF" --list-keys)"             --bind "ctrl-k:execute("$SELF" --import)+reload("$SELF" --list-keys)"             --bind "ctrl-u:execute("$SELF" --upload {1})")
+        NEXT_MODE="files"
+    else
+        RESULT=$("$SELF" --list-files | fzf             --cycle             --preview="head -n 20 {}"             --preview-window="down:wrap:10"             --header="$HEADER_FILES"             --prompt="2/2 ARCHIVOS: "             --inline-info             --expect="tab"             --bind "enter:execute("$SELF" --decrypt {})+reload("$SELF" --list-files)"             --bind "ctrl-n:execute("$SELF" --decrypt {})+reload("$SELF" --list-files)"             --bind "ctrl-p:execute("$SELF" --enc-sym {})+reload("$SELF" --list-files)"             --bind "ctrl-m:execute("$SELF" --enc-asym {})+reload("$SELF" --list-files)"             --bind "ctrl-s:execute("$SELF" --sign {})+reload("$SELF" --list-files)"             --bind "ctrl-v:execute("$SELF" --verify {})"             --bind "ctrl-k:execute("$SELF" --import {})")
+        NEXT_MODE="keys"
+    fi
+
+    EXIT_CODE=$?
+    KEY_PRESSED="${RESULT%%
+*}"
+
+    if [ "$KEY_PRESSED" = "tab" ]; then
+        MODE="$NEXT_MODE"
+    elif [ "$EXIT_CODE" -ne 0 ]; then
+        break
+    fi
+done
